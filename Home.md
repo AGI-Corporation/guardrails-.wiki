@@ -2,6 +2,8 @@
 
 > A professional AI safety guardrail testing and definition toolkit with LLM integration, adversarial testing, audit logging, a FastAPI REST API, and a Streamlit monitoring dashboard.
 
+![Guardrails Framework - Python Blueprint](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-python-blueprint.png)
+
 **Repository:** [AGI-Corporation/guardrails-](https://github.com/AGI-Corporation/guardrails-) | **License:** MIT | **Maintained by:** AGI Corporation
 
 ---
@@ -10,11 +12,38 @@
 
 The Guardrails Framework is a **runtime safety layer** that wraps LLM and RAG calls with configurable guardrails, ensuring AI systems behave safely, ethically, and in alignment with organizational and regulatory policies.
 
+![LLM Guardrails Architecture - Input Chaos filtered through Guardrails to safe Text Output](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-llm-diagram.png)
+
 It is designed for:
 - **MLOps and AI engineers** building production LLM pipelines.
 - **Red teams and safety researchers** running adversarial evaluations.
 - **Compliance and governance teams** needing audit trails and policy enforcement.
 - **DeSci and open science communities** collaborating on AI safety standards.
+
+---
+
+## How It Works: The Filter
+
+The Guardrails Framework acts as a **multi-stage filter**: bad data (harmful prompts, jailbreaks, injections) is caught and blocked, while quality data passes through to your LLM and back to the user.
+
+![Guardrails Filter - Bad Data blocked, Good Data passes through](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-filter-diagram.png)
+
+| Stage | What Happens |
+|---|---|
+| **Input** | Raw prompts enter with binary data, noise, and adversarial payloads |
+| **Core Concepts / Validators** | Guardrail rules evaluate the input against configured policies |
+| **The Filter** | Bad data (red) is rejected; quality data (blue) continues |
+| **Compliance Data** | Clean, safe, policy-compliant outputs reach your application |
+
+![Guardrails Validators and Compliance Data Flow](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-validators-flow.png)
+
+---
+
+## Neural Network Integration
+
+The framework wraps any LLM provider behind a unified neural network abstraction layer — enabling provider-agnostic guardrail policies that work across OpenAI, Anthropic, and local models.
+
+![Neural Network Globe - LLM abstraction layer with orange input and blue output streams](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-neural-network.png)
 
 ---
 
@@ -31,6 +60,8 @@ It is designed for:
 | RAG Guardrails | Source-aware checks for Retrieval-Augmented Generation pipelines |
 | Plugin System | Extensible registry for domain-specific guardrails |
 | Feedback Loop | Continuous learning from guardrail decisions and human feedback |
+
+![Python Guardrails Framework with robotic arms enforcing safety boundaries](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-python-robots.png)
 
 ---
 
