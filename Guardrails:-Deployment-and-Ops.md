@@ -2,23 +2,29 @@
 
 This page covers production deployment topologies, infrastructure configuration, scaling, hardening, and operational best practices for the Guardrails Framework.
 
----
-
-## Deployment Modes
-
-| Mode | Best For | Notes |
-|---|---|---|
-| **Local / Dev** | Development and testing | Single process, SQLite audit log |
-| **Docker** | Small teams, staging | Isolated, portable, easy to ship |
-| **Kubernetes** | Production at scale | HA, autoscaling, sidecar pattern |
-| **AWS Lambda** | Lightweight / serverless | Low ops overhead, pay-per-use |
-| **Sidecar** | Next to existing LLM services | Low latency, shared pod networking |
+![Guardrails Python Blueprint - production deployment architecture](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-python-blueprint.png)
 
 ---
 
-## Docker
+## Deployment Options
 
-### Build the Image
+### Option 1: Docker (Recommended for Most Deployments)
+
+```bash
+# Pull and run
+docker pull agicorporation/guardrails:latest
+
+docker run -d \
+  --name guardrails \
+  -p 8000:8000 \
+  -v $(pwd)/config.yaml:/app/config.yaml \
+  -v $(pwd)/audit_logs:/app/audit_logs \
+  -e GUARDRAILS_ENV=production \
+  -e OPENAI_API_KEY=$OPENAI_API_KEY \
+  agicorporation/guardrails:latest
+```
+
+### Dockerfile (Self-Hosted Build)
 
 ```dockerfile
 FROM python:3.11-slim
@@ -29,138 +35,238 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-EXPOSE 8000 8501
+RUN adduser --disabled-password --gecos '' guardrails
+USER guardrails
 
-CMD ["uvicorn", "api_server:app", "--host", "0.0.0.0", "--port", "8000"]
-```
+EXPOSE 8000
+HEALTHCHECK CMD curl -f http://localhost:8000/health || exit 1
 
-```bash
-docker build -t guardrails:latest .
-docker run -p 8000:8000 --env-file .env guardrails:latest
-```
-
-### Docker Compose (API + Dashboard)
-
-```yaml
-version: "3.9"
-services:
-  guardrails-api:
-    image: guardrails:latest
-    ports: ["8000:8000"]
-    env_file: .env
-    volumes:
-      - ./config.yaml:/app/config.yaml
-      - audit_data:/app/audit_logs
-
-  guardrails-dashboard:
-    image: guardrails:latest
-    command: streamlit run dashboard.py --server.port 8501
-    ports: ["8501:8501"]
-    env_file: .env
-
-volumes:
-  audit_data:
+CMD ["uvicorn", "guardrails.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
 ```
 
 ---
 
-## Kubernetes
-
-### Deployment Manifest
+## Kubernetes Deployment
 
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: guardrails-api
+  name: guardrails
+  namespace: ai-safety
 spec:
   replicas: 3
   selector:
     matchLabels:
-      app: guardrails-api
+      app: guardrails
   template:
     metadata:
       labels:
-        app: guardrails-api
+        app: guardrails
     spec:
       containers:
-        - name: guardrails-api
-          image: guardrails:latest
-          ports:
-            - containerPort: 8000
-          envFrom:
-            - secretRef:
-                name: guardrails-secrets
-          resources:
-            requests:
-              memory: "512Mi"
-              cpu: "250m"
-            limits:
-              memory: "1Gi"
-              cpu: "500m"
+      - name: guardrails
+        image: agicorporation/guardrails:latest
+        ports:
+        - containerPort: 8000
+        env:
+        - name: GUARDRAILS_ENV
+          value: "production"
+        - name: OPENAI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: llm-secrets
+              key: openai-api-key
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "1000m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 10
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardrails-service
+  namespace: ai-safety
+spec:
+  selector:
+    app: guardrails
+  ports:
+  - port: 80
+    targetPort: 8000
+  type: ClusterIP
 ```
 
-### Sidecar Pattern
+---
 
-Deploy the guardrails API as a sidecar container in the same pod as your main LLM service:
+## Infrastructure Reference Architecture
+
+![Guardrails LLM Architecture - production infrastructure flow](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-llm-diagram.png)
+
+```
+[Client] → [Load Balancer] → [Guardrails API (3x replicas)]
+                                        │
+                    ┌──────────────────┴──────────────────┐
+                    │                                 │
+            [LLM Provider API]              [Audit Log DB (PostgreSQL)]
+            (OpenAI/Anthropic)              [Redis Cache]
+                                            [Streamlit Dashboard]
+```
+
+---
+
+## Environment Variables Reference
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `GUARDRAILS_ENV` | Yes | `development` | Environment: `development`, `staging`, `production` |
+| `GUARDRAILS_CONFIG` | No | `config.yaml` | Path to guardrail configuration file |
+| `OPENAI_API_KEY` | If using OpenAI | — | OpenAI API key |
+| `ANTHROPIC_API_KEY` | If using Anthropic | — | Anthropic API key |
+| `DATABASE_URL` | No | SQLite | Audit log database connection string |
+| `REDIS_URL` | No | None | Redis URL for caching and rate limiting |
+| `LOG_LEVEL` | No | `INFO` | Log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `FAIL_OPEN` | No | `false` | `true` to pass requests on validator error (not for prod) |
+| `MAX_WORKERS` | No | `4` | Uvicorn worker count |
+
+---
+
+## Scaling Guidelines
+
+| Throughput Target | Recommended Config |
+|---|---|
+| < 100 req/s | Single container, 2 workers |
+| 100–500 req/s | 2–3 containers, 4 workers each |
+| 500–2,000 req/s | 5+ containers, horizontal autoscaling |
+| > 2,000 req/s | Dedicated validator worker pools + async queue |
+
+**Performance tuning tips:**
+- Enable Redis caching for session-level rate limiting
+- Use `fail-fast` validator mode to reduce P99 latency
+- Offload heavy ML validators (semantic similarity) to async workers
+- Use read replicas for audit log queries (keep writes on primary)
+
+---
+
+## Production Hardening Checklist
+
+### Security
+- [ ] TLS enforced at load balancer (minimum TLS 1.2)
+- [ ] API key authentication enabled and secrets stored in vault
+- [ ] `FAIL_OPEN=false` in production
+- [ ] Network policies: guardrails service only accessible to authorized callers
+- [ ] Plugin signatures verified at startup
+- [ ] Audit log storage encrypted at rest
+
+### Reliability
+- [ ] Liveness and readiness probes configured
+- [ ] Minimum 2 replicas (3+ for critical compliance environments)
+- [ ] Graceful shutdown configured (`SIGTERM` handling)
+- [ ] Circuit breaker configured for LLM provider calls
+- [ ] Audit log write failures alerting (never silently drop audit records)
+
+### Observability
+- [ ] Structured JSON logging enabled
+- [ ] Prometheus metrics endpoint exposed at `/metrics`
+- [ ] Streamlit dashboard accessible to ops team
+- [ ] Alerts configured for: bypass rate spike, P99 latency breach, audit log gap
+
+### Compliance
+- [ ] Audit log retention policy set (90 days minimum, 365 for CMMC)
+- [ ] HIPAA-class PII never written to application logs
+- [ ] Log access controls: audit logs readable by compliance team only
+- [ ] Policy change workflow documented and enforced via PRs
+
+---
+
+## Monitoring and Alerting
+
+![Neural Network Globe - monitored LLM provider with guardrail telemetry](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-neural-network.png)
+
+### Prometheus Metrics
+
+| Metric | Type | Description |
+|---|---|---|
+| `guardrails_requests_total` | Counter | Total requests evaluated |
+| `guardrails_decisions_total` | Counter | Decisions by type (block/warn/pass) |
+| `guardrails_risk_score` | Histogram | Distribution of risk scores |
+| `guardrails_validator_latency` | Histogram | Per-validator latency |
+| `guardrails_bypass_rate` | Gauge | Rolling bypass rate |
+| `guardrails_audit_log_lag` | Gauge | Audit write lag in seconds |
+
+### Recommended Alerts
 
 ```yaml
-containers:
-  - name: llm-service
-    image: my-llm-service:latest
-  - name: guardrails-sidecar
-    image: guardrails:latest
-    ports:
-      - containerPort: 8000
+# Prometheus alerting rules
+groups:
+  - name: guardrails
+    rules:
+      - alert: HighBypassRate
+        expr: guardrails_bypass_rate > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Guardrails bypass rate exceeds 5%"
+
+      - alert: AuditLogLag
+        expr: guardrails_audit_log_lag > 30
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Audit log write lag exceeds 30 seconds"
 ```
 
-The LLM service calls `localhost:8000/evaluate` before processing user inputs or returning outputs.
+---
+
+## Serverless / Cloud Functions Deployment
+
+For low-volume or event-driven workloads:
+
+```python
+# AWS Lambda handler
+from guardrails import GuardrailEngine
+
+_engine = None
+
+def handler(event, context):
+    global _engine
+    if _engine is None:
+        _engine = GuardrailEngine.from_config("config.yaml")
+    
+    result = _engine.evaluate_sync(event["prompt"])
+    return {
+        "statusCode": 200 if result.decision == "pass" else 403,
+        "body": result.to_json()
+    }
+```
+
+**Note:** Cold start adds ~3s latency on first invocation. Use provisioned concurrency for latency-sensitive workloads.
 
 ---
 
-## Scaling Considerations
+## Related Pages
 
-- **Stateless API:** The guardrail API is designed to be stateless. Scale horizontally freely.
-- **Audit Log Storage:** Use a centralized DB (PostgreSQL, RDS) or object storage (S3) in production instead of local files.
-- **Caching:** Cache guardrail results for identical inputs using Redis to reduce redundant processing.
-- **Async Processing:** For batch jobs, use an async queue (SQS, Celery) to evaluate large volumes without blocking.
-
----
-
-## Security Hardening Checklist
-
-- [ ] Enable TLS for all API traffic (HTTPS only in production).
-- [ ] Add authentication to the API (API keys, JWT, or OAuth2).
-- [ ] Rate limit all API endpoints (e.g., via NGINX or API Gateway).
-- [ ] Rotate all secrets (API keys) regularly and store them in a secrets manager (AWS Secrets Manager, HashiCorp Vault).
-- [ ] Restrict network access to the audit log database.
-- [ ] Enable structured logging and forward logs to your SIEM.
-- [ ] Set `plugin_failure_mode: fail_closed` in high-risk environments.
+- [Architecture Deep Dive](Guardrails:-Architecture-Deep-Dive) — Component-level architecture
+- [Configuration Reference](Guardrails:-Configuration-Reference) — Full config.yaml schema
+- [Governance and Threat Model](Guardrails:-Governance-and-Threat-Model) — Production compliance requirements
+- [Adversarial Testing Playbook](Guardrails:-Adversarial-Testing-Playbook) — Pre-launch security validation
 
 ---
 
-## Backup and Recovery
-
-- **Audit Logs:** Back up the audit log DB daily. Audit logs are immutable evidence and must be retained per your compliance policy.
-- **Config Files:** Version control all `config.yaml` files. Never store secrets in YAML — use environment variables or secrets managers.
-- **Plugin Registry:** Keep `plugins/` directory under version control and tag releases.
-
----
-
-## Monitoring
-
-| Signal | Tool | Notes |
-|---|---|---|
-| Latency / Throughput | Prometheus + Grafana | Scrape `/metrics` endpoint |
-| Incidents | Streamlit Dashboard | Real-time view for safety teams |
-| Error Rates | PagerDuty / OpsGenie | Alert on guardrail failure spikes |
-| Audit Logs | Splunk / Datadog | Forward via log shipper |
-
----
-
-## See Also
-
-- [Architecture Deep Dive](Guardrails:-Architecture-Deep-Dive)
-- [Configuration Reference](Guardrails:-Configuration-Reference)
-- [Use Cases and Integrations](Guardrails:-Use-Cases-and-Integrations)
-- [Home](Home)
+*Built with intent at [AGI Corporation](https://github.com/AGI-Corporation) — San Francisco, CA.*
