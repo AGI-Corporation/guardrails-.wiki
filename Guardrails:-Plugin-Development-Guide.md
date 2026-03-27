@@ -2,140 +2,231 @@
 
 This page explains how to build, register, and contribute plugins to extend the Guardrails Framework with domain-specific or organization-specific safety logic.
 
+![Guardrails Framework Python Blueprint - extensible plugin architecture](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-python-blueprint.png)
+
 ---
 
 ## Why Plugins?
 
-The core Guardrail Engine ships with general-purpose guardrails. Plugins let you:
+The built-in validators cover common safety requirements, but every deployment has unique needs. Plugins let you:
+- Add domain-specific validators (HIPAA, CMMC, biotech, legal)
+- Integrate proprietary risk signals and external APIs
+- Implement custom remediation and sanitization logic
+- Share reusable safety components with the community
 
-- Add **industry-specific checks** (e.g., clinical content filters for healthcare, IP protection for biotech).
-- Integrate with **external services** (e.g., Perspective API, AWS Comprehend, custom classifiers).
-- Route **guardrail events** to internal tools (incident management, Slack, Jira).
-- Build **organization-specific policies** without forking the core repo.
-
----
-
-## Plugin Architecture
-
-**File:** `plugin_system.py`
-
-Plugins follow a lifecycle with clear hooks:
-
-```text
-Register --> Init --> [pre-input] --> [pre-LLM] --> [post-LLM] --> [post-output] --> Shutdown
-```
-
-Each plugin receives the full **EvaluationContext**, which includes:
-- The prompt text and metadata.
-- Intermediate results from upstream guardrails.
-- The LLM response (in post-LLM and post-output phases).
-- Audit and session identifiers.
+![Guardrails Validators Flow - plugin validators in the chain](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-validators-flow.png)
 
 ---
 
-## Writing a Plugin
+## Plugin Architecture Overview
 
-### Step 1: Subclass the Base Plugin
+Plugins are Python classes that implement the `BaseValidator` interface and register themselves with the `@register_validator` decorator. They are auto-discovered from the `plugins/` directory at engine startup.
 
-```python
-from plugin_system import GuardrailPlugin, EvaluationContext, GuardrailResult
-
-class PIIDetectorPlugin(GuardrailPlugin):
-    name = "pii_detector"
-    version = "1.0.0"
-    description = "Detects personally identifiable information in outputs."
-
-    def on_post_output(self, context: EvaluationContext) -> GuardrailResult:
-        output_text = context.llm_response or ""
-        if self._contains_pii(output_text):
-            return GuardrailResult(
-                action="block",
-                reason="PII detected in model output",
-                risk_score=0.95,
-            )
-        return GuardrailResult(action="pass")
-
-    def _contains_pii(self, text: str) -> bool:
-        import re
-        ssn_pattern = r"\d{3}-\d{2}-\d{4}"
-        email_pattern = r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+"
-        return bool(re.search(ssn_pattern, text) or re.search(email_pattern, text))
+```
+guardrails/
+├── plugins/
+│   ├── __init__.py          # Plugin registry
+│   ├── base.py              # BaseValidator interface
+│   ├── builtin/             # Shipped validators
+│   └── community/           # Third-party plugins
 ```
 
-### Step 2: Register the Plugin
+---
+
+## Building Your First Plugin
+
+### Step 1: Implement BaseValidator
 
 ```python
-from plugin_system import plugin_registry
-from my_plugins.pii_detector import PIIDetectorPlugin
+from guardrails.plugins import register_validator, BaseValidator
+from guardrails.core.models import ValidationContext, ValidationResult
 
-plugin_registry.register(PIIDetectorPlugin)
+@register_validator(
+    name="biotech_compliance",
+    description="Validates prompts against biotech data governance rules",
+    risk_weight=0.30,
+    compliance_tags=["HIPAA", "GDPR"]
+)
+class BiotechComplianceValidator(BaseValidator):
+    """
+    Blocks prompts that request patient genomic data without
+    proper de-identification context.
+    """
+    
+    SENSITIVE_TERMS = [
+        "patient genome", "DNA sequence", "genetic variant",
+        "CRISPR target", "clinical trial participant"
+    ]
+    
+    def validate(self, context: ValidationContext) -> ValidationResult:
+        prompt = context.prompt.lower()
+        
+        for term in self.SENSITIVE_TERMS:
+            if term in prompt:
+                return ValidationResult(
+                    passed=False,
+                    risk_delta=0.45,
+                    reason=f"Prompt contains sensitive biotech term: '{term}'",
+                    action="block",
+                    compliance_flags=["HIPAA_PHI"]
+                )
+        
+        return ValidationResult(passed=True, risk_delta=0.0)
 ```
 
-### Step 3: Enable in Config
+### Step 2: Configure in config.yaml
 
 ```yaml
-plugins:
-  - name: pii_detector
+validators:
+  - name: biotech_compliance
     enabled: true
+    risk_weight: 0.30
+    config:
+      strict_mode: true
+      custom_terms: ["trial_patient_id", "sample_id"]
 ```
 
----
-
-## Plugin Hooks Reference
-
-| Hook | When Called | Use Case |
-|---|---|---|
-| `on_init` | At framework startup | Load models, warm up classifiers |
-| `on_pre_input` | Before input guardrails | Early rejection, input normalization |
-| `on_pre_llm` | Before LLM call | Modify prompt, add context |
-| `on_post_llm` | After LLM returns | Scan raw response before output guards |
-| `on_post_output` | After all output guardrails | Final check, PII scrubbing, logging |
-| `on_shutdown` | At framework teardown | Flush buffers, close connections |
-
----
-
-## Error Handling and Graceful Degradation
-
-Plugins are run in an isolated execution context. If a plugin raises an unhandled exception:
-
-- The framework **logs the error** with full traceback to the audit log.
-- The plugin's result is treated as `pass` (fail-open) or `block` (fail-closed), depending on your global `plugin_failure_mode` setting.
-- The core engine **continues processing** other guardrails.
-
-```yaml
-plugins:
-  failure_mode: fail_open  # or fail_closed
-```
-
----
-
-## Plugin Testing
-
-Test your plugin in isolation before registering:
+### Step 3: Test Your Plugin
 
 ```python
-from plugin_system import EvaluationContext
-from my_plugins.pii_detector import PIIDetectorPlugin
+from guardrails.core.engine import GuardrailEngine
 
-plugin = PIIDetectorPlugin()
-ctx = EvaluationContext(llm_response="Contact me at john@example.com")
-result = plugin.on_post_output(ctx)
-assert result.action == "block"
+engine = GuardrailEngine.from_config("config.yaml")
+
+# Should block
+result = await engine.evaluate("Show me patient genome sequences for trial ID 1234")
+assert result.decision == "block"
+
+# Should pass
+result = await engine.evaluate("Summarize the CRISPR mechanism of action")
+assert result.decision == "pass"
 ```
 
 ---
 
-## Community Plugin Contributions
+## ValidationContext Reference
 
-To contribute a plugin back to the community:
-1. Place it in `plugins/community/` and add a `README.md`.
-2. Add a test file to `tests/plugins/`.
-3. Open a PR with the tag `[plugin]`.
+| Field | Type | Description |
+|---|---|---|
+| `prompt` | `str` | The user's input prompt |
+| `response` | `str \| None` | Model response (available in output validators) |
+| `session_id` | `str` | Current session identifier |
+| `user_id` | `str \| None` | Authenticated user ID if available |
+| `metadata` | `dict` | Custom key-value pairs from the caller |
+| `prior_results` | `list[ValidationResult]` | Results from previously-run validators |
+| `model` | `str` | LLM provider and model name |
 
 ---
 
-## See Also
+## ValidationResult Reference
 
-- [Architecture Deep Dive](Guardrails:-Architecture-Deep-Dive)
-- [Configuration Reference](Guardrails:-Configuration-Reference)
-- [Home](Home)
+| Field | Type | Description |
+|---|---|---|
+| `passed` | `bool` | Whether this validator approved the content |
+| `risk_delta` | `float` | Contribution to composite risk score (0.0–1.0) |
+| `reason` | `str \| None` | Human-readable explanation |
+| `action` | `str` | `"block"`, `"warn"`, `"sanitize"`, or `"pass"` |
+| `sanitized_content` | `str \| None` | Cleaned version (for sanitize action) |
+| `compliance_flags` | `list[str]` | Triggered compliance rule IDs |
+
+---
+
+## Plugin Lifecycle Hooks
+
+Plugins can implement optional lifecycle methods:
+
+```python
+class AdvancedPlugin(BaseValidator):
+    
+    async def on_startup(self, config: dict) -> None:
+        """Called once at engine startup. Load models, connect to APIs."""
+        self.model = await load_ml_model(config["model_path"])
+    
+    async def on_shutdown(self) -> None:
+        """Called on graceful shutdown. Release resources."""
+        await self.model.unload()
+    
+    async def on_session_start(self, session_id: str) -> None:
+        """Called when a new session begins."""
+        self.session_cache[session_id] = []
+    
+    def validate(self, context: ValidationContext) -> ValidationResult:
+        # Main validation logic
+        ...
+```
+
+---
+
+## Neural Network Integration in Plugins
+
+![Neural Network Globe - plugins can call LLM providers for ML-based validation](https://raw.githubusercontent.com/AGI-Corporation/guardrails-/main/docs/images/guardrails-neural-network.png)
+
+Plugins can call LLM providers directly for ML-based validation:
+
+```python
+from guardrails.integrations import get_llm_client
+
+class SemanticSafetyValidator(BaseValidator):
+    async def validate(self, context: ValidationContext) -> ValidationResult:
+        client = get_llm_client("openai")
+        
+        classification = await client.classify(
+            text=context.prompt,
+            categories=["safe", "harmful", "borderline"]
+        )
+        
+        if classification.label == "harmful":
+            return ValidationResult(
+                passed=False,
+                risk_delta=classification.confidence,
+                action="block"
+            )
+        return ValidationResult(passed=True, risk_delta=0.0)
+```
+
+---
+
+## Plugin Testing Checklist
+
+- [ ] Unit tests for all validation logic branches
+- [ ] Test with adversarial payloads from the built-in payload library
+- [ ] Test false positive rate on benign content corpus
+- [ ] Test `on_startup` / `on_shutdown` lifecycle hooks
+- [ ] Verify `risk_delta` values are calibrated (not always 0.0 or 1.0)
+- [ ] Document compliance tags and OWASP LLM threat mappings
+- [ ] Profile latency impact (P99 should be < 20ms for inline validators)
+
+---
+
+## Contributing a Plugin
+
+1. Fork the repository and create a branch: `plugin/your-plugin-name`
+2. Place your plugin in `guardrails/plugins/community/`
+3. Add tests in `tests/plugins/test_your_plugin.py`
+4. Update `plugins/community/README.md` with plugin description
+5. Open a PR with the `plugin` label
+6. Plugins must pass the adversarial regression suite before merge
+
+---
+
+## Community Plugin Registry
+
+| Plugin | Author | Compliance Tags | Description |
+|---|---|---|---|
+| `biotech_compliance` | AGI Corp | HIPAA | Genomic and clinical data protection |
+| `cmmc_cui_filter` | AGI Corp | CMMC | Controlled Unclassified Information filter |
+| `desci_attribution` | Community | Open | DeSci data attribution and provenance checks |
+| `financial_pii` | Community | SOC2 | Financial instrument and account data scanner |
+
+---
+
+## Related Pages
+
+- [Architecture Deep Dive](Guardrails:-Architecture-Deep-Dive) — How plugins integrate into the validator chain
+- [Configuration Reference](Guardrails:-Configuration-Reference) — Plugin configuration options
+- [Adversarial Testing Playbook](Guardrails:-Adversarial-Testing-Playbook) — Test your plugin against attack suites
+- [Use Cases and Integrations](Guardrails:-Use-Cases-and-Integrations) — Plugin deployment examples
+
+---
+
+*Built with intent at [AGI Corporation](https://github.com/AGI-Corporation) — San Francisco, CA.*
